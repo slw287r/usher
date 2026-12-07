@@ -4,14 +4,13 @@
 #include <csignal>
 #include <cstdio>
 #include <string>
-#include <tbb/flow_graph.h>
-#include <tbb/pipeline.h>
-#include <tbb/task.h>
+#include <taskflow/taskflow.hpp>
 #include <thread>
 #include <mpi.h>
 #include <tuple>
 #include "src/usher-sampled/static_tree_mapper/index.hpp"
-void check_parent(MAT::Node* root,MAT::Tree& tree) {
+extern unsigned int num_threads;
+void check_parent(MatOptimize::MAT::Node* root,MatOptimize::MAT::Tree& tree) {
     if (root!=tree.get_node(root->node_id)) {
         fprintf(stderr, "dict mismatch at node %zu\n",root->node_id);
         raise(SIGTRAP);
@@ -25,7 +24,7 @@ void check_parent(MAT::Node* root,MAT::Tree& tree) {
 }
 
 static std::string
-serialize_move(move_type *in, MAT::Tree& tree) {
+serialize_move(move_type *in, MatOptimize::MAT::Tree& tree) {
     Mutation_Detailed::search_result result;
     result.set_sample_id(std::get<1>(*in)->sample_idx);
     result.mutable_place_targets()->Reserve(std::get<0>(*in).size());
@@ -55,10 +54,10 @@ serialize_move(move_type *in, MAT::Tree& tree) {
 }
 
 
-void check_order_node(MAT::Node* node) {
+void check_order_node(MatOptimize::MAT::Node* node) {
     int prev_pos=-1;
     for (const auto& mut : node->mutations) {
-        if (mut.get_position()>=(int)MAT::Mutation::refs.size()) {
+        if (mut.get_position()>=(int)MatOptimize::MAT::Mutation::refs.size()) {
             fprintf(stderr, "%zu: placement_check strange size\n",node->node_id);
             raise(SIGTRAP);
         }
@@ -69,11 +68,11 @@ void check_order_node(MAT::Node* node) {
         prev_pos=mut.get_position();
     }
 }
-void check_order(MAT::Mutations_Collection& in) {
+void check_order(MatOptimize::MAT::Mutations_Collection& in) {
     int prev_pos=-1;
     for (const auto& mut : in) {
         if (mut.get_position()<=prev_pos) {
-            if (mut.get_position()>=(int)MAT::Mutation::refs.size()) {
+            if (mut.get_position()>=(int)MatOptimize::MAT::Mutation::refs.size()) {
                 fprintf(stderr, "placement_check strange size\n");
                 raise(SIGTRAP);
             }
@@ -83,7 +82,7 @@ void check_order(MAT::Mutations_Collection& in) {
         prev_pos=mut.get_position();
     }
 }
-static void check_parent_match(MAT::Node* node,MAT::Tree& tree,char* name) {
+static void check_parent_match(MatOptimize::MAT::Node* node,MatOptimize::MAT::Tree& tree,char* name) {
     auto split_node_par_child=node->parent->children;
     if (std::find(split_node_par_child.begin(),split_node_par_child.end(),node)==split_node_par_child.end()) {
         fprintf(stderr, "%s parent mismatch\n",name);
@@ -94,8 +93,8 @@ static void check_parent_match(MAT::Node* node,MAT::Tree& tree,char* name) {
         raise(SIGTRAP);
     }
 }
-static void recv_and_place_follower(MAT::Tree &tree,
-                                    std::vector<MAT::Node *> &deleted_nodes,bool dry_run) {
+static void recv_and_place_follower(MatOptimize::MAT::Tree &tree,
+                                    std::vector<MatOptimize::MAT::Node *> &deleted_nodes,bool dry_run) {
     if (dry_run) {
         return;
     }
@@ -113,9 +112,9 @@ static void recv_and_place_follower(MAT::Tree &tree,
         Mutation_Detailed::placed_target parsed_target;
         parsed_target.ParseFromArray(buffer, bcast_size);
         //fprintf(stderr,"Recieved move target :%zu, split %zu, sample: %zu\n",parsed_target.target_node_id(),parsed_target.split_node_id(),parsed_target.sample_id());
-        MAT::Mutations_Collection sample_mutations;
-        MAT::Mutations_Collection shared_mutations;
-        MAT::Mutations_Collection splitted_mutations;
+        MatOptimize::MAT::Mutations_Collection sample_mutations;
+        MatOptimize::MAT::Mutations_Collection shared_mutations;
+        MatOptimize::MAT::Mutations_Collection splitted_mutations;
         load_mutations(parsed_target.sample_mutation_positions(),
                        parsed_target.sample_mutation_other_fields(),
                        sample_mutations.mutations);
@@ -164,78 +163,82 @@ static void recv_and_place_follower(MAT::Tree &tree,
     }
 }
 
-typedef tbb::flow::multifunction_node<Sample_Muts*, tbb::flow::tuple<Sample_Muts*>> Fetcher_Node_t;
-struct Fetcher {
-    bool& is_first;
-    Sample_Muts* operator()(tbb::flow_control& fc) const {
-        int res_size;
-        while(true) {
-            mpi_trace_print("follower send work req \n");
-            MPI_Send(&res_size, 0, MPI_BYTE, 0, PLACEMENT_WORK_REQ_TAG, MPI_COMM_WORLD);
-            MPI_Status status;
-            MPI_Probe(0, PLACEMENT_WORK_RES_TAG, MPI_COMM_WORLD, &status);
-            mpi_trace_print("follower recieve work res \n");
-            MPI_Get_count(&status, MPI_BYTE, &res_size);
-            if (res_size==0) {
-                MPI_Recv(&res_size, res_size, MPI_BYTE, 0, PLACEMENT_WORK_RES_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-                if (is_first) {
-                    continue;
-                }
-                fprintf(stderr, "tag: %d, sender:%d, error %d",status.MPI_TAG,status.MPI_SOURCE,status.MPI_ERROR);
-                fprintf(stderr, "Fetcher exit \n");
-                fc.stop();
-                return nullptr;
-            } else {
-                break;
+// Fetch a sample from the leader via MPI
+static Sample_Muts* fetch_sample_from_leader(bool& is_first) {
+    int res_size;
+    while(true) {
+        mpi_trace_print("follower send work req \n");
+        MPI_Send(&res_size, 0, MPI_BYTE, 0, PLACEMENT_WORK_REQ_TAG, MPI_COMM_WORLD);
+        MPI_Status status;
+        MPI_Probe(0, PLACEMENT_WORK_RES_TAG, MPI_COMM_WORLD, &status);
+        mpi_trace_print("follower recieve work res \n");
+        MPI_Get_count(&status, MPI_BYTE, &res_size);
+        if (res_size==0) {
+            MPI_Recv(&res_size, res_size, MPI_BYTE, 0, PLACEMENT_WORK_RES_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            if (is_first) {
+                continue;
             }
-        }
-        is_first=false;
-        auto buffer=new char[res_size];
-        MPI_Recv(buffer, res_size, MPI_BYTE, 0, PLACEMENT_WORK_RES_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-        mpi_trace_print("follower recieved work res \n");
-        Mutation_Detailed::sample_to_place parsed;
-        parsed.ParseFromArray(buffer, res_size);
-        auto out=new Sample_Muts;
-        out->sample_idx=parsed.sample_id();
-        load_mutations(parsed.sample_mutation_positions(),parsed.sample_mutation_other_fields(),out->muts);
-        mpi_trace_print( "follower finished parsing \n");
-        delete[] buffer;
-        return out;
-    }
-};
-struct Finder {
-    MAT::Tree& tree;
-    const Traversal_Info &in;
-    const std::vector<MAT::Node *> &dfs_ordered_nodes;
-    bool fix_tree;
-    void operator()(Sample_Muts* to_search)const {
-        std::string buffer;
-        if (fix_tree) {
-            buffer = serialize_move(place_sample_fixed_idx(in, to_search, dfs_ordered_nodes),tree);
+            fprintf(stderr, "tag: %d, sender:%d, error %d",status.MPI_TAG,status.MPI_SOURCE,status.MPI_ERROR);
+            fprintf(stderr, "Fetcher exit \n");
+            return nullptr;
         } else {
-            buffer = serialize_move(find_place(tree, to_search),tree);
+            break;
         }
-        //fprintf(stderr, "follower sent placement \n");
-        MPI_Send(buffer.c_str(), buffer.size(), MPI_BYTE, 0, PROPOSED_PLACE,
-                 MPI_COMM_WORLD);
-        delete to_search;
     }
-};
-void follower_place_sample(MAT::Tree &main_tree,int batch_size,bool dry_run) {
+    is_first=false;
+    auto buffer=new char[res_size];
+    MPI_Recv(buffer, res_size, MPI_BYTE, 0, PLACEMENT_WORK_RES_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    mpi_trace_print("follower recieved work res \n");
+    Mutation_Detailed::sample_to_place parsed;
+    parsed.ParseFromArray(buffer, res_size);
+    auto out=new Sample_Muts;
+    out->sample_idx=parsed.sample_id();
+    load_mutations(parsed.sample_mutation_positions(),parsed.sample_mutation_other_fields(),out->muts);
+    mpi_trace_print( "follower finished parsing \n");
+    delete[] buffer;
+    return out;
+}
+void follower_place_sample(MatOptimize::MAT::Tree &main_tree,int batch_size,bool dry_run) {
     Traversal_Info traversal_info;
-    std::vector<MAT::Node *> dfs_ordered_nodes;
+    std::vector<MatOptimize::MAT::Node *> dfs_ordered_nodes;
     if (dry_run) {
         traversal_info = build_idx(main_tree);
         dfs_ordered_nodes = main_tree.depth_first_expansion();
     }
     check_parent(main_tree.root, main_tree);
-    std::vector<MAT::Node *> deleted_nodes;
+    std::vector<MatOptimize::MAT::Node *> deleted_nodes;
     bool is_first=true;
     std::thread tree_update_thread(recv_and_place_follower,std::ref(main_tree),std::ref(deleted_nodes),dry_run);
-    tbb::parallel_pipeline(batch_size,
-                           tbb::make_filter<void,Sample_Muts*>(tbb::filter::serial,Fetcher{is_first})&
-                           tbb::make_filter<Sample_Muts*,void>(
-                               tbb::filter::parallel,Finder{main_tree,traversal_info,dfs_ordered_nodes,dry_run}));
+    {
+        tf::Executor executor(num_threads);
+
+        // Finder function based on dry_run mode
+        auto finder_func = [&](Sample_Muts* to_search) {
+            std::string buffer;
+            if (dry_run) {
+                buffer = serialize_move(place_sample_fixed_idx(traversal_info, to_search, dfs_ordered_nodes), main_tree);
+            } else {
+                buffer = serialize_move(find_place(main_tree, to_search), main_tree);
+            }
+            //fprintf(stderr, "follower sent placement \n");
+            MPI_Send(buffer.c_str(), buffer.size(), MPI_BYTE, 0, PROPOSED_PLACE, MPI_COMM_WORLD);
+            delete to_search;
+        };
+
+        // Fetch samples and spawn finder tasks
+        while (true) {
+            Sample_Muts* sample = fetch_sample_from_leader(is_first);
+            if (sample == nullptr) {
+                break; // No more work
+            }
+            // Spawn async task to find placement
+            executor.silent_async([&, sample]() {
+                finder_func(sample);
+            });
+        }
+
+        executor.wait_for_all();
+    }
     for (auto node : deleted_nodes) {
         delete node;
     }

@@ -1,8 +1,9 @@
+#include <tbb/info.h>
 #include "extract.hpp"
 
 po::variables_map parse_extract_command(po::parsed_options parsed) {
 
-    uint32_t num_cores = tbb::task_scheduler_init::default_num_threads();
+    uint32_t num_cores = tbb::info::default_concurrency();
     std::string num_threads_message = "Number of threads to use when possible [DEFAULT uses all available cores, " + std::to_string(num_cores) + " detected on this machine]";
     po::variables_map vm;
     po::options_description conv_desc("extract options");
@@ -12,7 +13,7 @@ po::variables_map parse_extract_command(po::parsed_options parsed) {
     ("input-gtf,g", po::value<std::string>()->default_value(""),
      "Input GTF annotations file (only used with --taxodium)")
     ("input-fasta,f", po::value<std::string>()->default_value(""),
-     "Input FASTA reference file (only used with --taxodium)")
+     "Input FASTA reference file (only used with --taxodium or --reroot)")
     ("samples,s", po::value<std::string>()->default_value(""),
      "Select samples by explicitly naming them. One per line")
     ("metadata,M", po::value<std::string>()->default_value(""),
@@ -61,6 +62,8 @@ po::variables_map parse_extract_command(po::parsed_options parsed) {
      "Write the path of mutations defining each clade in the subtree to the target file.")
     ("all-paths,A", po::value<std::string>()->default_value(""),
      "Write mutations assigned to each node in the subtree in depth-first traversal order to the target file.")
+    ("write-diff", po::value<std::string>()->default_value(""),
+     "Write MAPLE diff file representing selected subtree. Default is full tree")
     ("write-vcf,v", po::value<std::string>()->default_value(""),
      "Output VCF file representing selected subtree. Default is full tree")
     ("no-genotypes,n", po::bool_switch(),
@@ -90,13 +93,17 @@ po::variables_map parse_extract_command(po::parsed_options parsed) {
     ("minimum-subtrees-size,N", po::value<size_t>()->default_value(0),
      "Use to generate a series of JSON or Newick format files representing subtrees of the indicated size which cover all queried samples. Uses and overrides -j and -t output arguments.")
     ("reroot,y", po::value<std::string>()->default_value(""),
-     "Indicate an internal node ID to reroot the output tree to. Applied before all other manipulation steps.")
+     "Indicate an internal node ID to reroot the output tree to. --input-fasta and --write-reroot-reference should also be provided so that the new root's reference sequence is captured. Applied before all other manipulation steps.")
+    ("write-reroot-reference", po::value<std::string>()->default_value(""),
+     "After rerooting, apply the root node's allele changes to the input reference (provided by --input-fasta) and write the modified reference to the indicated file.")
     ("usher-single-subtree-size,X", po::value<size_t>()->default_value(0),
      "Use to produce an usher-style single sample subtree of the indicated size with all selected samples plus random samples to fill. Produces .nh and .txt files.")
     ("usher-minimum-subtrees-size,x", po::value<size_t>()->default_value(0),
      "Use to produce an usher-style minimum set of subtrees of the indicated size which include all of the selected samples. Produces .nh and .txt files.")
     ("usher-clades-txt", po::bool_switch(),
      "When producing usher-style subtree(s), also write an usher-style clades.txt file with clade annotations for selected samples, if the tree has clade annotations.")
+    ("usher-anchor-samples", po::value<std::string>()->default_value(""),
+     "Add samples from file to usher-style subtree(s) (e.g. to provide larger-scale context by including well-known vaccine strains)")
     ("add-random,W", po::value<size_t>()->default_value(0),
      "Add exactly W samples at random to your selection. Affected by -Z and overridden by -z.")
     ("select-nearest,Y", po::value<size_t>()->default_value(0),
@@ -113,8 +120,8 @@ po::variables_map parse_extract_command(po::parsed_options parsed) {
      "Set to write all final stored metadata to a tsv.")
     ("whitelist,L", po::value<std::string>()->default_value(""),
      "Pass a list of samples, one per line, to always retain regardless of any other parameters.")
-    ("node-stats", po::value<std::string>()->default_value(""),
-     "Write a tsv file of the total leaf count and total mutations for each internal node.")
+    ("load-all-metadata", po::bool_switch(),
+    "Use to load all input metadata from -M regardless of sample selection. Significantly increases memory usage.")
     ("threads,T", po::value<uint32_t>()->default_value(num_cores), num_threads_message.c_str())
     ("help,h", "Print help messages");
     // Collect all the unrecognized options from the first pass. This will include the
@@ -168,6 +175,7 @@ void extract_main (po::parsed_options parsed) {
     size_t usher_single_subtree_size = vm["usher-single-subtree-size"].as<size_t>();
     size_t usher_minimum_subtrees_size = vm["usher-minimum-subtrees-size"].as<size_t>();
     bool usher_clades_txt = vm["usher-clades-txt"].as<bool>();
+    std::string usher_anchor_samples = vm["usher-anchor-samples"].as<std::string>();
     size_t setsize = vm["set-size"].as<size_t>();
     size_t minimum_subtrees_size = vm["minimum-subtrees-size"].as<size_t>();
     bool limit_lca = vm["limit-to-lca"].as<bool>();
@@ -177,6 +185,7 @@ void extract_main (po::parsed_options parsed) {
     bool break_ties = vm["break-ties"].as<bool>();
     bool include_nt = vm["include-nt"].as<bool>();
     size_t distance_threshold = vm["distance-threshold"].as<size_t>();
+    bool load_all = vm["load-all-metadata"].as<bool>();
 
     boost::filesystem::path path(dir_prefix);
     if (!boost::filesystem::exists(path)) {
@@ -193,6 +202,7 @@ void extract_main (po::parsed_options parsed) {
     std::string closest_relatives_filename = dir_prefix + vm["closest-relatives"].as<std::string>();
     std::string within_dist_filename = dir_prefix + vm["within-distance"].as<std::string>();
     std::string tree_filename = dir_prefix + vm["write-tree"].as<std::string>();
+    std::string diff_filename = dir_prefix + vm["write-diff"].as<std::string>();
     std::string vcf_filename = dir_prefix + vm["write-vcf"].as<std::string>();
     std::string output_mat_filename = dir_prefix + vm["write-mat"].as<std::string>();
     std::string output_tax_filename = dir_prefix + vm["write-taxodium"].as<std::string>();
@@ -204,7 +214,7 @@ void extract_main (po::parsed_options parsed) {
     std::string gtf_filename = dir_prefix + vm["input-gtf"].as<std::string>();
     std::string fasta_filename = dir_prefix + vm["input-fasta"].as<std::string>();
     std::string dump_metadata = dir_prefix + vm["dump-metadata"].as<std::string>();
-    std::string node_stats_filename = dir_prefix + vm["node-stats"].as<std::string>();
+    std::string reroot_reference_file = dir_prefix + vm["write-reroot-reference"].as<std::string>();
 
 
     std::vector<std::string> additional_meta_fields;
@@ -215,7 +225,7 @@ void extract_main (po::parsed_options parsed) {
     uint32_t num_threads = vm["threads"].as<uint32_t>();
     //check that at least one of the output filenames (things which take dir_prefix)
     //are set before proceeding.
-    std::vector<std::string> outs = {sample_path_filename, clade_path_filename, all_path_filename, tree_filename, vcf_filename, output_mat_filename, output_tax_filename, json_filename, used_sample_filename, node_stats_filename};
+    std::vector<std::string> outs = {sample_path_filename, clade_path_filename, all_path_filename, tree_filename, diff_filename, vcf_filename, output_mat_filename, output_tax_filename, json_filename, used_sample_filename};
     if (!std::any_of(outs.begin(), outs.end(), [=](std::string f) {
     return f != dir_prefix;
 }) &&
@@ -226,7 +236,7 @@ usher_single_subtree_size == 0 && usher_minimum_subtrees_size == 0) {
         }
     }
 
-    tbb::task_scheduler_init init(num_threads);
+    tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, num_threads);
 
     timer.Start();
     fprintf(stderr, "Loading input MAT file %s.\n", input_mat_filename.c_str());
@@ -472,8 +482,24 @@ usher_single_subtree_size == 0 && usher_minimum_subtrees_size == 0) {
     }
     //before performing any other action, reroot the tree if requested.
     if (reroot_node != "") {
-        reroot_tree(&T, reroot_node);
+        if (reroot_reference_file != dir_prefix) {
+            if (fasta_filename == dir_prefix) {
+                fprintf(stderr, "ERROR: --write-reroot-reference requires a FASTA reference file (--input-fasta/-f file.fasta)\n");
+                exit(1);
+            }
+        } else {
+            fprintf(stderr, "WARNING: calling --reroot produces a tree that no longer matches the original reference.  "
+                    "Without --input-fasta and --write-reroot-reference, the new reference is left implicit "
+                    "unless you already have the sequence of node %s.", reroot_node.c_str());
+            reroot_reference_file.clear();
+            fasta_filename.clear();
+        }
+        reroot_tree(&T, reroot_node, fasta_filename, reroot_reference_file);
+    } else if (reroot_reference_file != dir_prefix) {
+        fprintf(stderr, "ERROR: --write-reroot-reference is applicable only if --reroot/-y is given.\n");
+        exit(1);
     }
+
     fprintf(stderr, "Completed in %ld msec \n\n", timer.Stop());
     //retrive path information for samples, clades, everything before pruning occurs. Behavioral change
     //to get the paths post-pruning, will need to save a new tree .pb and then repeat the extract command on that
@@ -494,11 +520,24 @@ usher_single_subtree_size == 0 && usher_minimum_subtrees_size == 0) {
     //if usher-style subtree output is requested,
     //produce that.
 
+    std::vector<std::string> anchor_samples;
+    if (usher_anchor_samples != "") {
+        if (usher_minimum_subtrees_size > 0 || usher_single_subtree_size) {
+            anchor_samples = read_sample_names(usher_anchor_samples);
+            if (anchor_samples.size() == 0) {
+                fprintf(stderr, "ERROR: --usher-anchor-samples file is empty or unparseable!");
+                exit(1);
+            }
+        } else {
+          fprintf(stderr, "ERROR: --usher-anchor-samples may be used only together with --usher-minimum-subtrees-size/-x and/or --usher-single-subtree-size/-X\n");
+          exit(1);
+        }
+    }
     if (usher_minimum_subtrees_size > 0) {
         timer.Start();
         fprintf(stderr, "Random minimum sample subtrees of size %ld requested.\n", usher_minimum_subtrees_size);
         if (samples.size() > 0) {
-            MAT::get_random_sample_subtrees(&T, samples, dir_prefix, usher_minimum_subtrees_size, 0, false, retain_branch);
+            MAT::get_random_sample_subtrees(&T, samples, dir_prefix, usher_minimum_subtrees_size, 0, false, retain_branch, anchor_samples);
         } else {
             fprintf(stderr, "ERROR: Minimum sample subtree output requested with no valid samples! Check selection parameters\n");
             exit(1);
@@ -509,7 +548,7 @@ usher_single_subtree_size == 0 && usher_minimum_subtrees_size == 0) {
         timer.Start();
         fprintf(stderr, "Random single encompassing subtree of size %ld requested.\n", usher_single_subtree_size);
         if (samples.size() > 0) {
-            MAT::get_random_single_subtree(&T, samples, dir_prefix, usher_single_subtree_size, 0, false, retain_branch);
+            MAT::get_random_single_subtree(&T, samples, dir_prefix, usher_single_subtree_size, 0, false, retain_branch, anchor_samples);
         } else {
             fprintf(stderr, "ERROR: Encompassing subtree output requested with no valid samples! Check selection parameters\n");
             exit(1);
@@ -633,12 +672,21 @@ usher_single_subtree_size == 0 && usher_minimum_subtrees_size == 0) {
             metav.push_back(m);
         }
         assert (metav.size() > 0);
-        std::set<std::string> samples_included(samples.begin(), samples.end());
         if (output_tax_filename == dir_prefix) {
             // Don't do this in the case of taxodium pb output
-            for (auto mv: metav) {
-                auto scm = read_metafile(mv, samples_included);
-                catmeta.emplace_back(scm);
+            if (load_all) {
+                //if we're loading all sample data anyways, no need to convert to a set. 
+                std::set<std::string> empty;
+                for (auto mv: metav) {
+                    auto scm = read_metafile(mv, empty, true);
+                    catmeta.emplace_back(scm);
+                }
+            } else {
+                std::set<std::string> samples_included(samples.begin(), samples.end());
+                for (auto mv: metav) {
+                    auto scm = read_metafile(mv, samples_included);
+                    catmeta.emplace_back(scm);
+                }
             }
         }
     }
@@ -803,18 +851,11 @@ usher_single_subtree_size == 0 && usher_minimum_subtrees_size == 0) {
         submet["selected_for"] = ranmap;
         catmeta.emplace_back(submet);
     }
-
-    if (node_stats_filename != dir_prefix) {
-        timer.Start();
-        fprintf(stderr, "Writing node stats to %s\n", node_stats_filename.c_str());
-        std::ofstream outfile (node_stats_filename);
-        size_t leaf_count_total, mut_count_total;
-        print_node_stats(T.root, leaf_count_total, mut_count_total, outfile);
-        outfile.close();
-        fprintf(stderr, "Completed in %ld msec\n\n", timer.Stop());
-    }
-
     //last step is to convert the subtree to other file formats
+    if (diff_filename != dir_prefix) {
+        fprintf(stderr, "Generating MAPLE diff of final tree\n");
+        make_diff(subtree, diff_filename, samples);
+    }
     if (vcf_filename != dir_prefix) {
         fprintf(stderr, "Generating VCF of final tree\n");
         make_vcf(subtree, vcf_filename, no_genotypes, samples);

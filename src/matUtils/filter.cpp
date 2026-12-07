@@ -1,4 +1,5 @@
 #include "filter.hpp"
+#include "translate.hpp"
 
 /*
 Functions in this module take a MAT and a set of samples and return the a smaller MAT
@@ -161,7 +162,55 @@ static void apply_ref_changes(MAT::Node* node, std::vector<MAT::Mutation>& ref_c
     }
 }
 
-void reroot_tree(MAT::Tree* T, std::string rnid) {
+
+static void write_fasta(std::ofstream &out, const std::string& name, const char *sequence, size_t seq_len, size_t line_len) {
+    // Write fasta with line_len-base-wide lines to out stream.
+    out << ">" << name << '\n';
+    for (size_t i = 0;  i < seq_len;  i+= line_len) {
+        size_t num_bases = std::min(seq_len - i, line_len);
+        out.write(sequence+i, num_bases);
+        out << '\n';
+    }
+}
+
+static void modify_fasta(std::vector<MAT::Mutation>& changes, const std::string& input_reference, const std::string& output_reference,
+                         const std::string& output_name) {
+    // Apply the root node's mutations to input_reference to make output_reference.
+    if (changes.size() == 0) {
+        fprintf(stderr, "No mutations provided to modify_fasta; %s will be the same as %s.\n",
+                output_reference.c_str(), input_reference.c_str());
+    }
+    std::ifstream input_ref_stream(input_reference);
+    if (!input_ref_stream) {
+        fprintf(stderr, "ERROR: Could not open input fasta file '%s'!\n", input_reference.c_str());
+        exit(1);
+    }
+    std::ofstream output_ref_stream(output_reference);
+    if (!output_ref_stream) {
+        fprintf(stderr, "ERROR: Could not open output fasta file '%s'!\n", output_reference.c_str());
+        exit(1);
+    }
+    std::string ref = build_reference(input_ref_stream);
+    input_ref_stream.close();
+    size_t ref_len = ref.length();
+    for (auto mut: changes) {
+      if ((size_t)mut.position > ref_len) {
+            fprintf(stderr, "ERROR: Input fasta file %s has sequence length %zu, can't apply a mutation at position %d\n ",
+                    input_reference.c_str(), ref_len, mut.position);
+            exit(1);
+        }
+        char tree_ref = MAT::get_nuc(mut.ref_nuc);
+        if (ref[mut.position-1] != tree_ref) {
+          fprintf(stderr, "WARNING: expected input base at position %d to be %c but found %c\n",
+                  mut.position, tree_ref, ref[mut.position-1]);
+        }
+        ref[mut.position-1] = MAT::get_nuc(mut.mut_nuc);
+    }
+    write_fasta(output_ref_stream, output_name, ref.c_str(), ref_len, 120);
+    output_ref_stream.close();
+}
+
+void reroot_tree(MAT::Tree* T, const std::string& rnid, const std::string& input_reference, const std::string& output_reference) {
     //to reroot, we traverse from the root down to the new root via an rsearch
     //moving the parent to be the child of the next node in each up to the final node.
     //Preserve root-as-reference by moving and inverting mutations as we move nodes.
@@ -170,17 +219,18 @@ void reroot_tree(MAT::Tree* T, std::string rnid) {
         fprintf(stderr, "ERROR: New root selection not found in tree. Exiting\n");
         exit(1);
     }
-    if (T->root->mutations.size() != 0) {
-        // The way mutations are handled below assumes that the root and reference are synonymous,
-        // and as we change the rooting of the tree, we change the mutations to reflect that the
-        // reference is changing as well.  In order to preserve the original reference in the case
-        // that the root differs from it, we would have to do something else with mutations to keep
-        // things consistent.  I'm not going to implement that until & unless there's a need for it.
-        fprintf(stderr, "ERROR: Root node has mutations; support for maintaining existing reference has not been implemented. Exiting\n");
-        exit(1);
-    }
-    fprintf(stderr, "Moving root to node %s over a distance of %ld connections.\n", rnid.c_str(), norder.size());
+    // The new root will not be a leaf when we are done, but keep track of whether it started
+    // as a leaf.
+    bool new_root_was_leaf = (norder[0]->children.size() == 0);
+    fprintf(stderr, "Moving root to node %s over a distance of %ld connections.\n", rnid.c_str(), norder.size()-1);
     std::vector<MAT::Mutation> ref_changes;
+    // If the current root node has mutations, then move them to the ref_changes list.
+    if (T->root->mutations.size() != 0) {
+        for (auto m: T->root->mutations) {
+            add_ref_change(ref_changes, m);
+        }
+        T->root->mutations.clear();
+    }
     std::reverse(norder.begin(), norder.end()); //reverse so the root is first.
     for (size_t i = 0; i < norder.size() - 1; i++) {
 
@@ -221,6 +271,42 @@ void reroot_tree(MAT::Tree* T, std::string rnid) {
             mut.ref_nuc = mut.par_nuc;
         }
     }
+    // If the new root, norder.back(), was a leaf, then its identity would be lost by changing it
+    // to an internal node because internal node IDs are not written when saving.  Also, the tree
+    // now has one fewer leaf.  Add a new leaf on root to keep the original leaf identity.
+    MAT::Node* new_root = norder.back();
+    if (new_root_was_leaf) {
+        fprintf(stderr, "New root was a leaf node; retaining it as leaf node on new root internal node.\n");
+        T->rename_node(rnid, "new_root_" + rnid);
+        T->create_node(rnid, new_root, 0.0);
+    }
+    // If the original root, norder[0], has no remaining children, then it has changed from an
+    // internal node (with name node_1) to a leaf node.  But if a leaf node has the name node_1,
+    // there will be a fatal error from MAT::create_node (node_1 already in the tree) during
+    // parsing of the Newick string.  To prevent that error, assign a new name to the new leaf node.
+    MAT::Node* old_root = norder[0];
+    if (old_root->children.size() == 0) {
+        std::string new_name = "former_root";
+        int uid = 1;
+        while (T->get_node(new_name) != NULL) {
+            new_name = "former_root_" + std::to_string(uid++);
+        }
+        fprintf(stderr, "Former root has become a leaf node; assigning new name '%s'.\n",
+                new_name.c_str());
+        T->rename_node(old_root->identifier, new_name);
+    }
     assert (T->get_node(rnid)->is_root());
     apply_ref_changes(T->root, ref_changes);
+    if (!output_reference.empty()) {
+        int change_count = 0;
+        for (auto mut: ref_changes) {
+            if (mut.mut_nuc != mut.ref_nuc) {
+                change_count++;
+            }
+        }
+        fprintf(stderr, "Writing rerooted reference sequence with %d changes to %s\n",
+                change_count, output_reference.c_str());
+        std::string output_name = "rerooted_reference";
+        modify_fasta(ref_changes, input_reference, output_reference, output_name);
+    }
 }

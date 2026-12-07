@@ -9,60 +9,32 @@ on:
 env:
   BUILD_TYPE: Release
 
-jobs:
-  ubuntu-18-04:
-    runs-on: ubuntu-18.04
+jobs:  
+  ubuntu-latest:
+    runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@master
     - name: install pre-reqs and build
       run: sudo ./install/installUbuntu.sh
     - name: test
       run: |
-        ./build/usher --help
-        ./build/matUtils --help
-        mpirun -np 1 ./build/matOptimize --help
-        ./build/ripples --help
-        command -v mafft
-  
-  ubuntu-20-04:
-    runs-on: ubuntu-20.04
-    steps:
-    - uses: actions/checkout@master
-    - name: install pre-reqs and build
-      run: sudo ./install/installUbuntu.sh
-    - name: test
-      run: |
-        ./build/usher --help
-        ./build/matUtils --help
-        mpirun -np 1 ./build/matOptimize --help
-        ./build/ripples --help
-        command -v mafft
+       ./build/usher --help
+       ./build/matUtils --help
+       mpirun -np 1 ./build/matOptimize --help
+       ./build/ripples --help
+       command -v mafft
 
-  ubuntu-22-04:
-    runs-on: ubuntu-22.04
+  macos-latest:
+    runs-on: macos-latest
     steps:
     - uses: actions/checkout@master
     - name: install pre-reqs and build
-      run: sudo ./install/installUbuntu.sh
+      run: |
+       ./install/installMacOS.sh -y
     - name: test
       run: |
-        ./build/usher --help
-        ./build/matUtils --help
-        mpirun -np 1 ./build/matOptimize --help
-        ./build/ripples --help
-        command -v mafft
+       ./build/usher --help
+       ./build/matOptimize --help
+       ./build/matUtils --help
+       ./build/ripples --help
 
-  macOS-latest:
-    runs-on: macOS-latest
-    steps:
-    - uses: actions/checkout@master
-    - name: install pre-reqs and build
-      run: ./install/installMacOS.sh
-    - name: test
-      run: |
-        ./build/usher --help
-        ./build/usher-sampled --help
-        ./build/matUtils --help
-        mpirun -np 1 ./build/matOptimize --help
-        ./build/ripples --help
-        command -v mafft

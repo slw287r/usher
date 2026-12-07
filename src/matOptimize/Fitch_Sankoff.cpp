@@ -15,7 +15,7 @@
 #include <emmintrin.h>
 #include <smmintrin.h>
 #endif
-namespace MAT = Mutation_Annotated_Tree;
+namespace MAT = MatOptimize::Mutation_Annotated_Tree;
 //get state of ancestor at position
 nuc_one_hot get_this_state(MAT::Node* ancestor,int position) {
     auto iter = ancestor->mutations.find(position);
@@ -44,7 +44,7 @@ static void set_state_2(uint8_t child1,uint8_t child2,uint8_t& boundary1_major_a
         //Not seting minor allele if nuc_present is ambiguous, because it cannot be boundary
     } else {
         //This is a tie, Forward pass will break tie with parent, (or arbitrarily if parent agree with neither), taking it as tie case, and boundary case, as alleles not present have a difference of 1 with present allele (can become a 3-allele tie and then follow parent when moving nodes around)
-        boundary1_major_allele=((~nuc_present)<<4)|nuc_present;
+        boundary1_major_allele=(static_cast<uint8_t>(~nuc_present)<<4)|nuc_present;
     }
 }
 //move the least significant bit of each nibble to the first 4 bits to form one hot state encoding
@@ -311,6 +311,8 @@ int FS_forward_assign_states_only(const std::vector<MAT::Node*>& bfs_ordered_nod
     return mutation_count;
 }
 #endif
+
+using namespace MatOptimize;
 void Fitch_Sankoff_Whole_Tree(const std::vector<backward_pass_range>& child_idx_range,const std::vector<forward_pass_range>& parent_idx,const MAT::Mutation & base,const mutated_t& mutated,Fitch_Sankoff_Out_Container& output,MAT::Tree* try_similar) {
 
     FS_backward_pass(child_idx_range,output.minor_major_allele,mutated,base.get_ref_one_hot());

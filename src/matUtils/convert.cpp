@@ -1,12 +1,13 @@
 #include "convert.hpp"
 #include "nlohmann_json.hpp"
-#include "tbb/pipeline.h"
+#include "tbb/parallel_pipeline.h"
 #include <algorithm>
 #include <csignal>
 #include <cstdint>
 #include <tbb/parallel_sort.h>
 #include <unordered_map>
 #include <vector>
+#include <tbb/info.h>
 
 using json = nlohmann::json;
 
@@ -279,9 +280,9 @@ void write_vcf_rows(std::ostream& vcf_file, MAT::Tree T, bool print_genotypes, c
             return left.first<right.first;
         });
         uint pos=0;
-        tbb::parallel_pipeline(tbb::task_scheduler_init::default_num_threads()*2,tbb::make_filter<void,uint>(tbb::filter::serial_in_order,Pos_Finder{pos,pos_genotypes})&
-                               tbb::make_filter<uint,std::string*>(tbb::filter::parallel,VCF_Line_Writer{pos_genotypes,leaf_count,print_genotypes,chrom})
-        &tbb::make_filter<std::string*,void>(tbb::filter::serial_in_order,[&vcf_file](std::string* to_write) {
+        tbb::parallel_pipeline(tbb::info::default_concurrency()*2,tbb::make_filter<void,uint>(tbb::filter_mode::serial_in_order,Pos_Finder{pos,pos_genotypes})&
+                               tbb::make_filter<uint,std::string*>(tbb::filter_mode::parallel,VCF_Line_Writer{pos_genotypes,leaf_count,print_genotypes,chrom})
+        &tbb::make_filter<std::string*,void>(tbb::filter_mode::serial_in_order,[&vcf_file](std::string* to_write) {
             if (to_write) {
                 vcf_file<<*to_write;
                 delete to_write;
@@ -313,6 +314,86 @@ void make_vcf (MAT::Tree T, std::string vcf_filepath, bool no_genotypes, std::ve
         boost::iostreams::close(outbuf);
         outfile.close();
         //fclose(vcf_file);
+    } catch (const boost::iostreams::gzip_error& e) {
+        std::cout << e.what() << '\n';
+    }
+}
+
+
+/// MAPLE diff output
+
+void write_one_maple_diff(MAT::Node* node, std::vector<MAT::Mutation*>& mut_stack, std::ostream& diff_file) {
+    // Header is like FASTA, '>' followed by name:
+    diff_file << '>' << node->identifier << '\n';
+    // Write out substitutions ordered by position, accounting for reversions or multiple successive mutations
+    off_t max_pos = 0;
+    for (MAT::Mutation* mut: mut_stack) {
+        if (mut->position > max_pos) {
+            max_pos = mut->position;
+        }
+    }
+    char *refs = new char[max_pos+1];
+    char *alts = new char[max_pos+1];
+    memset(refs, 0, max_pos+1);
+    memset(alts, 0, max_pos+1);
+    for (MAT::Mutation* mut: mut_stack) {
+        if (refs[mut->position] == 0) {
+          refs[mut->position] = std::tolower(MAT::get_nuc(mut->par_nuc));
+        }
+        alts[mut->position] = std::tolower(MAT::get_nuc(mut->mut_nuc));
+    }
+    off_t i;
+    for (i = 1;  i < max_pos+1;  i++) {
+        if (alts[i] != 0 && alts[i] != refs[i]) {
+            diff_file << alts[i] << '\t' << i << '\n';
+        }
+    }
+    delete refs;
+    delete alts;
+}
+
+void make_diff_r(MAT::Node* node, std::vector<MAT::Mutation*>& mut_stack, std::ostream& diff_file, std::set<std::string>& samples_to_include) {
+    // Recursively descend from node, accumulating mutations on the path from root.  When a leaf is
+    // found in samples_to_include, print out its differences from references in MAPLE diff format.
+    size_t start_size = mut_stack.size();
+    for (MAT::Mutation& mut: node->mutations) {
+        mut_stack.push_back(&mut);
+    }
+    if (mut_stack.size() != start_size + node->mutations.size()) {
+      fprintf(stderr, "Error: start_size %lu + mut count %lu != final size %lu\n", start_size, node->mutations.size(), mut_stack.size());
+      exit(1);
+    }
+    for (MAT::Node *child: node->children) {
+        make_diff_r(child, mut_stack, diff_file, samples_to_include);
+    }
+    if (node->is_leaf() && samples_to_include.find(node->identifier) != samples_to_include.end()) {
+        write_one_maple_diff(node, mut_stack, diff_file);
+    }
+    for (auto mut: node->mutations) {
+        mut_stack.pop_back();
+    }
+}
+
+void make_diff (MAT::Tree& T, std::string diff_filename, std::vector<std::string> samples_vec) {
+    std::set<std::string> samples_to_include;
+    if (samples_vec.size() == 0) {
+        auto tv = T.get_leaves_ids();
+        samples_to_include.insert(tv.begin(),tv.end());
+    } else {
+        samples_to_include.insert(samples_vec.begin(), samples_vec.end());
+    }
+    try {
+        std::ofstream outfile(diff_filename, std::ios::out | std::ios::binary);
+        boost::iostreams::filtering_streambuf<boost::iostreams::output> outbuf;
+        if (diff_filename.find(".gz\0") != std::string::npos) {
+            outbuf.push(boost::iostreams::gzip_compressor());
+        }
+        outbuf.push(outfile);
+        std::ostream diff_file(&outbuf);
+        std::vector<MAT::Mutation*> mut_stack;
+        make_diff_r(T.root, mut_stack, diff_file, samples_to_include);
+        boost::iostreams::close(outbuf);
+        outfile.close();
     } catch (const boost::iostreams::gzip_error& e) {
         std::cout << e.what() << '\n';
     }
@@ -427,7 +508,7 @@ MAT::Tree load_mat_from_json(std::string json_filename) {
     return T;
 }
 
-json get_json_entry(MAT::Node* n, std::vector<std::unordered_map<std::string,std::unordered_map<std::string,std::string>>>* catmeta, size_t div = 0, bool use_clade_zero = false, bool use_clade_one = false) {
+json get_json_entry(MAT::Node* n, std::vector<std::unordered_map<std::string,std::unordered_map<std::string,std::string>>>* catmeta, size_t div = 0, std::vector<bool> use_clade_n = {false}, std::vector<std::map<std::string, std::string>> parent_cav = {} ) {
     //each node has 3 constituent attributes
     //node_attrs, branch_attrs, and children. If its a leaf,
     //it also has a simple name attribute.
@@ -447,40 +528,41 @@ json get_json_entry(MAT::Node* n, std::vector<std::unordered_map<std::string,std
     std::unordered_map<std::string,std::vector<std::string>> nmap {{"nuc", mutids},};
     //mutation information is encoded twice in the output we're using.
     //don't ask me why.
-    std::unordered_map<std::string,std::string> mutv {{"nuc mutations", muts}, {"sample",n->identifier}};
+    std::unordered_map<std::string,std::string> mutv {{"nuc mutations", muts}, {"sample",n->identifier}, {"id",n->identifier}};
     sj["branch_attrs"] = {{"labels",mutv}, {"mutations",nmap}};
     //note: the below is pretty much sars-cov-2 specific. but so is all json-related things.
     //need to declare maps to get nlohmann to interpret these as key pairs.
     div += mutids.size();
-    std::string c1av = "";
-    std::string c2av = "";
-    if (n->clade_annotations.size() >= 1) {
-        c1av = n->clade_annotations[0];
+    
+    int annot_size = n->clade_annotations.size();
+    std::vector<std::map<std::string, std::string>> cav(annot_size);
+    for ( int c=0; c < annot_size; c++) {
+         
+        if (use_clade_n[c]) {
+            
+            if (n->clade_annotations[c] == ""){
+                cav[c] = parent_cav[c];
+            } else {
+                cav[c] = {{"value",n->clade_annotations[c]}};
+            }
+        }
     }
-    if (n->clade_annotations.size() >= 2) {
-        //json output supports two simultaneous clade annotations
-        //being nextstrain and pangolin, since this is very specific
-        //to sars-cov-2 phylogenomics. Additional fields are ignored
-        //at this point.
-        c1av = n->clade_annotations[1];
-    }
-    std::unordered_map<std::string,std::string> c1a {{"value",c1av}};
-    std::unordered_map<std::string,std::string> c2a {{"value",c2av}};
+    
     std::string country = n->identifier.substr(0, n->identifier.find("/"));
     std::string date = n->identifier.substr( n->identifier.find_last_of("|")+1, n->identifier.size() );
     std::unordered_map<std::string,std::string> com {{"value",country}};
     std::unordered_map<std::string,std::string> dam {{"value",date}};
     if ((n->is_leaf()) && (country.length() != n->identifier.size()) && (date.length() != n->identifier.size()) ) {
-        sj["node_attrs"] = { {"country",com}, {"date",dam},{"div", div}, {"MAT_Clade_0", c1a}, {"MAT_Clade_1", c2a} };
+        sj["node_attrs"] = { {"country",com}, {"date",dam},{"div", div}};
     } else {
         sj["node_attrs"]["div"] = div;
-        if (use_clade_zero) {
-            sj["node_attrs"]["MAT_Clade_0"] = c1a;
-        }
-        if (use_clade_one) {
-            sj["node_attrs"]["MAT_Clade_1"] = c2a;
-        }
     }
+    
+    for (int c=0; c < annot_size; c++){
+        if (use_clade_n[c])
+            sj["node_attrs"]["MAT_Clade_"+std::to_string(c)] = cav[c];
+    }
+    
     for (const auto& cmet: *catmeta) {
         for (const auto& cmi: cmet) {
             if (cmi.second.find(n->identifier) != cmi.second.end()) {
@@ -493,7 +575,7 @@ json get_json_entry(MAT::Node* n, std::vector<std::unordered_map<std::string,std
     sj["name"] = n->identifier;
     std::vector<json> child_json;
     for (auto cn: n->children) {
-        json cj = get_json_entry(cn, catmeta, div, use_clade_zero, use_clade_one);
+        json cj = get_json_entry(cn, catmeta, div, use_clade_n, cav );
         child_json.push_back(cj);
         sj["children"] = child_json;
     }
@@ -505,6 +587,26 @@ void write_json_from_mat(MAT::Tree* T, std::string output_filename, std::vector<
     json nj;
     std::string desc = "JSON generated by matUtils. If you have metadata you wish to display, you can now drag on a CSV/TSV file and it will be added into this view, [see here](https://docs.nextstrain.org/projects/auspice/en/latest/advanced-functionality/drag-drop-csv-tsv.html) for more info.";
     std::unordered_map<std::string,std::string> lm = {{"branch_label", "none"}};
+    int annot_size = T->root->clade_annotations.size();
+    
+    // check clade annotations that should be written
+    std::vector<bool> use_clades(annot_size,{false});
+    
+    for (auto n: T->depth_first_expansion()) {
+        int idx = 0;
+        for (const auto& c: n->clade_annotations) {
+            ++idx;
+            
+            if (!c.empty()) {
+                use_clades[idx] = true;
+            }
+        }
+        if (std::all_of(use_clades.begin(), use_clades.end(), [](bool b) { return b;})) {
+            break;
+        }
+    }
+    
+    // set Nextclade extension configurations
     nj = {
         {"version","v2"},
         {
@@ -520,9 +622,11 @@ void write_json_from_mat(MAT::Tree* T, std::string output_filename, std::vector<
         {
             "tree",{
                 {"name","wrapper"},
+                {"node_attrs",{ {"div",0} }}
             }
         }
     };
+    
     //add metadata to the header colorings if any exist
     if (catmeta->size()>0) {
         for (const auto& cmet: *catmeta) {
@@ -538,33 +642,19 @@ void write_json_from_mat(MAT::Tree* T, std::string output_filename, std::vector<
             }
         }
     }
-    //check whether each of the mat clade annotation fields are used by any sample.
-    bool uses_clade_0 = false;
-    bool uses_clade_1 = false;
-    for (auto n: T->depth_first_expansion()) {
-        if (n->clade_annotations.size() >= 1) {
-            if (n->clade_annotations[0] != "") {
-                uses_clade_0 = true;
-            }
-            if (n->clade_annotations.size() >= 2) {
-                if (n->clade_annotations[1] != "") {
-                    uses_clade_1 = true;
-                }
-            }
+    
+    int idx = 0;
+    for (const bool& c: use_clades) {
+        if (c) {
+            nj["meta"]["extensions"]["nextclade"]["clade_node_attrs"].push_back({{"name","MAT_Clade_" + std::to_string(idx)},{"displayName","MAT_Clade_"+ std::to_string(idx+1)},{"description","MAT_Clade_" + std::to_string(idx+1) + "as inferred or proposed by UShER, matUtils, or Autolin."},{"hideInWeb",false},{"skipAsReference",true}} );
+            
+            std::unordered_map<std::string,std::string> cmap {{"key","MAT_Clade_" + std::to_string(idx)},{"title","MAT_Clade_" + std::to_string(idx+1)},{"type","categorical"}};
+            nj["meta"]["colorings"].push_back(cmap);
         }
-        if ((uses_clade_0) && (uses_clade_1)) {
-            break;
-        }
+        ++idx;
     }
-    if (uses_clade_0) {
-        std::unordered_map<std::string,std::string> c1map {{"key","MAT_Clade_0"},{"title","MAT_Clade_1"},{"type","categorical"}};
-        nj["meta"]["colorings"].push_back(c1map);
-    }
-    if (uses_clade_1) {
-        std::unordered_map<std::string,std::string> c2map {{"key","MAT_Clade_1"},{"title","MAT_Clade_2"},{"type","categorical"}};
-        nj["meta"]["colorings"].push_back(c2map);
-    }
-    auto treestuff = get_json_entry(T->root, catmeta, 0, uses_clade_0, uses_clade_1);
+    
+    auto treestuff = get_json_entry(T->root, catmeta, 0, use_clades);
     nj["tree"]["children"] = json::array({treestuff});
     std::ofstream out(output_filename);
     // out << std::setw(4) << nj << std::endl;

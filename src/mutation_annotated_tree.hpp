@@ -2,6 +2,7 @@
 #include <fstream>
 #include <unordered_map>
 #include <string>
+#include <string_view>
 #include <sstream>
 #include <stdio.h>
 #include <vector>
@@ -11,9 +12,10 @@
 #include <algorithm>
 #include <cassert>
 #include <tbb/flow_graph.h>
-#include <tbb/reader_writer_lock.h>
+#include <tbb/rw_mutex.h>
 #include <tbb/scalable_allocator.h>
-#include <tbb/task_scheduler_init.h>
+#include <tbb/global_control.h>
+#include <tbb/info.h>
 #include <tbb/blocked_range.h>
 #include <tbb/task_group.h>
 #include <tbb/tbb.h>
@@ -50,6 +52,13 @@ struct Mutation {
     bool is_missing;
     inline bool operator< (const Mutation& m) const {
         return ((*this).position < m.position);
+    }
+    inline bool operator== (const Mutation& m) const {
+      return ((*this).position == m.position &&
+              (*this).is_missing == m.is_missing &&
+              (*this).chrom == m.chrom &&
+              (*this).par_nuc == m.par_nuc &&
+              (*this).mut_nuc == m.mut_nuc);
     }
     inline Mutation copy() const {
         Mutation m;
@@ -95,23 +104,25 @@ class Node {
     Node();
     Node(std::string id, float l);
     Node(std::string id, Node* p, float l);
+    explicit Node(std::string_view id, Node* p, float bl, size_t level);
 
     void add_mutation(Mutation mut);
     void clear_mutations();
     void clear_annotations();
+    Mutation_Annotated_Tree::Node* find_child_with_muts(std::vector<Mutation> &muts);
 };
 
 class Tree {
   private:
     void remove_node_helper (std::string nid, bool move_level);
     void depth_first_expansion_helper(Node* node, std::vector<Node*>& vec) const;
-    std::unordered_map <std::string, Node*> all_nodes;
   public:
     Tree() {
         root = NULL;
         curr_internal_node = 0;
         all_nodes.clear();
     }
+    explicit Tree(size_t num_nodes);
 
     std::string new_internal_node_id() {
         return "node_" + std::to_string(++curr_internal_node);
@@ -121,6 +132,7 @@ class Tree {
     Node* root;
     tbb::concurrent_unordered_map<std::string, std::vector<std::string>> condensed_nodes;
     tbb::concurrent_unordered_set<std::string> condensed_leaves;
+    std::unordered_map <std::string, Node*> all_nodes;
 
     size_t curr_internal_node;
     size_t get_max_level () const;
@@ -135,6 +147,7 @@ class Tree {
     Node* get_node (std::string identifier) const;
     bool is_ancestor (std::string anc_id, std::string nid) const;
     std::vector<Node*> rsearch (const std::string& nid, bool include_self = false) const;
+    std::vector<Node*> rsearch (const std::string& nid, size_t radius, bool include_self = false) const;
     std::string get_clade_assignment (const Node* n, int clade_id, bool include_self = true) const;
     void remove_node (std::string nid, bool move_level);
     void remove_single_child_nodes();
@@ -149,6 +162,8 @@ class Tree {
     void collapse_tree();
     void rotate_for_display(bool reverse = false);
     void rotate_for_consistency();
+
+    std::unordered_map<std::string, Node*>& get_all_nodes();
 };
 
 std::string get_newick_string(const Tree& T, bool b1, bool b2, bool b3=false, bool b4=false);
@@ -167,8 +182,8 @@ Tree get_tree_copy(const Tree& tree, const std::string& identifier="");
 
 Node* LCA (const Tree& tree, const std::string& node_id1, const std::string& node_id2);
 Tree get_subtree (const Tree& tree, const std::vector<std::string>& samples, bool keep_clade_annotations=false);
-void get_random_single_subtree (Mutation_Annotated_Tree::Tree* T, std::vector<std::string> samples, std::string outdir, size_t subtree_size, size_t tree_idx = 0, bool use_tree_idx = false, bool retain_original_branch_len = false);
-void get_random_sample_subtrees (Mutation_Annotated_Tree::Tree* T, std::vector<std::string> samples, std::string outdir, size_t subtree_size, size_t tree_idx = 0, bool use_tree_idx = false, bool retain_original_branch_len = false);
+void get_random_single_subtree (Mutation_Annotated_Tree::Tree* T, std::vector<std::string> samples, std::string outdir, size_t subtree_size, size_t tree_idx = 0, bool use_tree_idx = false, bool retain_original_branch_len = false, std::vector<std::string> anchor_samples = std::vector<std::string>());
+void get_random_sample_subtrees (Mutation_Annotated_Tree::Tree* T, std::vector<std::string> samples, std::string outdir, size_t subtree_size, size_t tree_idx = 0, bool use_tree_idx = false, bool retain_original_branch_len = false, std::vector<std::string> anchor_samples = std::vector<std::string>());
 void get_sample_mutation_paths (Mutation_Annotated_Tree::Tree* T, std::vector<std::string> samples, std::string mutation_paths_filename);
 void clear_tree(Tree& tree);
 

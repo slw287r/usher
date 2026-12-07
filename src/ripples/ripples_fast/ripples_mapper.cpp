@@ -1,17 +1,14 @@
 #include "ripples.hpp"
-#include "src/mutation_annotated_tree.hpp"
 #include <cassert>
 #include <csignal>
 #include <stack>
 #include <vector>
-struct Mapper_Cont:public tbb::task {
-    std::vector<Ripples_Mapper_Mut> muts;
-    tbb::task* execute() override {
-        return nullptr;
-    }
+
+struct Mapper_Cont {
+    std::vector<ripples::Ripples_Mapper_Mut> muts;
 };
-void prep_output(const Pruned_Sample &sample,std::vector<Ripples_Mapper_Mut> &init,
-                 Ripples_Mapper_Output_Interface &out, size_t node_size) {
+void prep_output(const ripples::Pruned_Sample &sample,std::vector<ripples::Ripples_Mapper_Mut> &init,
+                 ripples::Ripples_Mapper_Output_Interface &out, size_t node_size) {
     const auto &init_mut = sample.sample_mutations;
     auto out_size=node_size * (init_mut.size() + 1);
     out.mut_count_out.reserve(out_size+8);
@@ -25,26 +22,28 @@ void prep_output(const Pruned_Sample &sample,std::vector<Ripples_Mapper_Mut> &in
     out.mut_count_out[(init_mut.size()) * node_size].set(init_mut.size(), true);
     init.emplace_back();
 }
+
 struct Mapper_Op_Common {
-    Ripples_Mapper_Output_Interface &out;
+		ripples::Ripples_Mapper_Output_Interface &out;
     const size_t stride;
     const size_t mut_count;
     const std::vector<int>& idx_map;
     const std::vector<bool>& do_parallel;
-    const std::vector<Mapper_Info> &traversal_track;
+    const std::vector<ripples::Mapper_Info> &traversal_track;
     const int skip_idx;
     const unsigned short tree_height;
-    Mut_Count_t& get_mut_count_ref(size_t node_idx,unsigned short mut_idx) {
+		ripples::Mut_Count_t& get_mut_count_ref(size_t node_idx,unsigned short mut_idx) {
         return out.mut_count_out[mut_idx*stride+node_idx];
     }
-    Mut_Count_t& get_final_mut_count_ref(size_t node_idx) {
+		ripples::Mut_Count_t& get_final_mut_count_ref(size_t node_idx) {
         return out.mut_count_out[mut_count*stride+node_idx];
     }
     void set_sibling(size_t node_idx,bool is_sibling) {
         out.is_sibling[node_idx]=is_sibling;
     }
 };
-std::pair<const MAT::Node*,MAT::Mutation> get_parent_mut(const MAT::Node* node,int pos) {
+
+std::pair<const ripples::MAT::Node*,ripples::MAT::Mutation> get_parent_mut(const ripples::MAT::Node* node,int pos) {
     node=node->parent;
     while (node!=nullptr) {
         for(auto mut:node->mutations) {
@@ -54,9 +53,10 @@ std::pair<const MAT::Node*,MAT::Mutation> get_parent_mut(const MAT::Node* node,i
         }
         node=node->parent;
     }
-    return std::make_pair(nullptr,MAT::Mutation());
+    return std::make_pair(nullptr,ripples::MAT::Mutation());
 }
-static void only_from_parent(const Ripples_Mapper_Mut& mut,size_t this_idx,unsigned short& mut_accumulated,std::vector<Ripples_Mapper_Mut>& this_mut_out,Mapper_Op_Common& cfg) {
+
+static void only_from_parent(const ripples::Ripples_Mapper_Mut& mut,size_t this_idx,unsigned short& mut_accumulated,std::vector<ripples::Ripples_Mapper_Mut>& this_mut_out, Mapper_Op_Common& cfg) {
     auto is_valid = mut.valid();
     if (mut.mut_idx != mut.NULL_MUT_IDX) {
         cfg.get_mut_count_ref(this_idx,mut.mut_idx).set(
@@ -67,11 +67,12 @@ static void only_from_parent(const Ripples_Mapper_Mut& mut,size_t this_idx,unsig
     }
     this_mut_out.push_back(mut);
 }
+
 void set_mut_count(int this_idx,
-                   std::vector<Ripples_Mapper_Mut> &this_mut_out,
-                   const MAT::Mutation *this_mut_start,
-                   const MAT::Mutation *this_mut_end, bool is_leaf,
-                   const std::vector<Ripples_Mapper_Mut> &parent_muts,
+                   std::vector<ripples::Ripples_Mapper_Mut> &this_mut_out,
+                   const ripples::MAT::Mutation *this_mut_start,
+                   const ripples::MAT::Mutation *this_mut_end, bool is_leaf,
+                   const std::vector<ripples::Ripples_Mapper_Mut> &parent_muts,
                    Mapper_Op_Common &cfg) {
     auto iter = parent_muts.begin();
     auto end = parent_muts.end();
@@ -142,7 +143,8 @@ void set_mut_count(int this_idx,
     }
     cfg.set_sibling(this_idx,is_sibling);
 }
-void merge_mutation_only(std::vector<Ripples_Mapper_Mut>& this_mut_out,const MAT::Node* node,const std::vector<Ripples_Mapper_Mut>& parent_muts) {
+
+void merge_mutation_only(std::vector<ripples::Ripples_Mapper_Mut>& this_mut_out,const ripples::MAT::Node* node,const std::vector<ripples::Ripples_Mapper_Mut>& parent_muts) {
     auto iter = parent_muts.begin();
     auto end = parent_muts.end();
     this_mut_out.reserve(node->mutations.size()+parent_muts.size());
@@ -173,12 +175,13 @@ void merge_mutation_only(std::vector<Ripples_Mapper_Mut>& this_mut_out,const MAT
         iter++;
     }
 }
+
 static void
-serial_mapper(const std::vector<Ripples_Mapper_Mut> &parent_muts,
+serial_mapper(const std::vector<ripples::Ripples_Mapper_Mut> &parent_muts,
               Mapper_Op_Common &cfg,
               int start_idx) {
-    const std::vector<Mapper_Info> &traversal_track=cfg.traversal_track;
-    std::vector<std::vector<Ripples_Mapper_Mut>> stack;
+    const std::vector<ripples::Mapper_Info> &traversal_track=cfg.traversal_track;
+    std::vector<std::vector<ripples::Ripples_Mapper_Mut>> stack;
     int end_idx=traversal_track[start_idx].sibling_start_idx;
     auto base_level = traversal_track[start_idx].level;
     stack.reserve(cfg.tree_height - base_level);
@@ -214,27 +217,28 @@ serial_mapper(const std::vector<Ripples_Mapper_Mut> &parent_muts,
                       stack.size()==1 ? parent_muts : stack[stack.size()-2], cfg);
     }
 }
-struct Mapper_Op : public tbb::task {
-    const std::vector<Ripples_Mapper_Mut> &parent_muts;
+
+struct Mapper_Op {
+    const std::vector<ripples::Ripples_Mapper_Mut> &parent_muts;
     Mapper_Op_Common& cfg;
-    const MAT::Node *node;
-    Mapper_Op(const std::vector<Ripples_Mapper_Mut> &parent_muts,
+    const ripples::MAT::Node *node;
+    Mapper_Op(const std::vector<ripples::Ripples_Mapper_Mut> &parent_muts,
               Mapper_Op_Common& cfg,
-              const MAT::Node *node)
+              const ripples::MAT::Node *node)
         : parent_muts(parent_muts), cfg(cfg), node(node) {}
-    tbb::task *execute() override {
+    void execute() {
         auto dfs_idx=node->dfs_idx;
         auto this_idx = cfg.idx_map[dfs_idx];
         if(this_idx<0||this_idx==cfg.skip_idx) {
-            return nullptr;
+            return;
         }
         if (!cfg.do_parallel[dfs_idx]) {
             serial_mapper(parent_muts,cfg,this_idx);
-            return nullptr;
+            return;
         }
 
-        auto cont=new (allocate_continuation()) Mapper_Cont;
-        auto &this_mut_out = cont->muts;
+        Mapper_Cont cont;
+        auto &this_mut_out = cont.muts;
 
         if (node->identifier=="node_7194") {
             //raise(SIGTRAP);
@@ -248,34 +252,39 @@ struct Mapper_Op : public tbb::task {
         // merge_mutation_only(this_mut_out,node,parent_muts);
         //}
 
-        cont->set_ref_count(node->children.size());
+        tbb::task_group tg;
         if (this_idx == 0) {
             for (const auto child : node->children) {
-                cont->spawn(*new (cont->allocate_child())
-                            Mapper_Op(parent_muts, cfg, child));
+                tg.run([child, &parent_muts=this->parent_muts, &cfg=this->cfg]() {
+                    Mapper_Op child_op(parent_muts, cfg, child);
+                    child_op.execute();
+                });
             }
         } else {
-
             for (const auto child : node->children) {
-                cont->spawn(*new (cont->allocate_child())
-                            Mapper_Op(this_mut_out, cfg, child));
+                tg.run([child, &this_mut_out, &cfg=this->cfg]() {
+                    Mapper_Op child_op(this_mut_out, cfg, child);
+                    child_op.execute();
+                });
             }
         }
-        return node->children.empty()?cont:nullptr;
+        tg.wait();
     }
 };
-void ripples_mapper(const Pruned_Sample &sample,
-                    Ripples_Mapper_Output_Interface &out,
+
+namespace ripples {
+void ripples_mapper(const ripples::Pruned_Sample &sample,
+                    ripples::Ripples_Mapper_Output_Interface &out,
                     size_t node_size,
                     const std::vector<int>& idx_map,
                     const std::vector<bool>& do_parallel,
-                    const std::vector<Mapper_Info> &traversal_track,
+                    const std::vector<ripples::Mapper_Info> &traversal_track,
                     const unsigned short tree_height,
-                    const MAT::Node *root,
-                    const MAT::Node *skip_node) {
+                    const ripples::MAT::Node *root,
+                    const ripples::MAT::Node *skip_node) {
     auto temp=get_parent_mut(root,0);
     auto mut_size = sample.sample_mutations.size();
-    std::vector<Ripples_Mapper_Mut> root_muts;
+    std::vector<ripples::Ripples_Mapper_Mut> root_muts;
     prep_output(sample, root_muts,out, node_size);
     Mapper_Op_Common cfg{out,
                          node_size,
@@ -285,6 +294,7 @@ void ripples_mapper(const Pruned_Sample &sample,
                          traversal_track,
                          idx_map[skip_node->dfs_idx],
                          tree_height};
-    tbb::task::spawn_root_and_wait(*new (tbb::task::allocate_root())
-                                   Mapper_Op(root_muts, cfg, root));
+    Mapper_Op root_op(root_muts, cfg, root);
+    root_op.execute();
 }
+};

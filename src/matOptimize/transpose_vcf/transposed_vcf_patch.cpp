@@ -8,7 +8,7 @@
 #include <tbb/concurrent_vector.h>
 #include <tbb/flow_graph.h>
 #include <tbb/parallel_for.h>
-#include <tbb/pipeline.h>
+#include <tbb/parallel_pipeline.h>
 #include "../Fitch_Sankoff.hpp"
 #include "../mutation_annotated_tree.hpp"
 #include "../tree_rearrangement_internal.hpp"
@@ -24,7 +24,7 @@
 #include <sys/types.h>
 #include <signal.h>
 
-namespace MAT = Mutation_Annotated_Tree;
+namespace MAT = MatOptimize::Mutation_Annotated_Tree;
 struct Pos_Mut {
     int position;
     uint8_t mut;

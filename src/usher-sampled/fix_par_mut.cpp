@@ -3,15 +3,15 @@
 #include <string>
 #include <tbb/concurrent_unordered_set.h>
 #include <tbb/parallel_for.h>
-#include <tbb/task.h>
+#include <tbb/task_group.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-void clean_up_internal_nodes(MAT::Node* this_node,MAT::Tree& tree,std::unordered_set<size_t>& changed_nodes_local,std::unordered_set<size_t>& node_with_inconsistent_state);
+void clean_up_internal_nodes(MatOptimize::MAT::Node* this_node,MatOptimize::MAT::Tree& tree,std::unordered_set<size_t>& changed_nodes_local,std::unordered_set<size_t>& node_with_inconsistent_state);
 //add mutation m to parent_mutations, which represent the mutation of a node relative to root,
 //or update major allele if already present
-static void ins_mut(Mutation_Set &parent_mutations,Mutation_Annotated_Tree::Mutation &m) {
+static void ins_mut(Mutation_Set &parent_mutations,MatOptimize::Mutation_Annotated_Tree::Mutation &m) {
     auto temp = parent_mutations.insert(m);
     //other major allele of leaf node is also counted
     if (!temp.second) {
@@ -22,7 +22,7 @@ static void ins_mut(Mutation_Set &parent_mutations,Mutation_Annotated_Tree::Muta
             parent_mutations.erase(temp.first);
         } else {
             // update state
-            const_cast<MAT::Mutation&>(*temp.first).set_mut_one_hot(m.get_mut_one_hot());
+            const_cast<MatOptimize::MAT::Mutation&>(*temp.first).set_mut_one_hot(m.get_mut_one_hot());
         }
     } else {
         if (m.get_mut_one_hot()==m.get_ref_one_hot()) {
@@ -30,40 +30,34 @@ static void ins_mut(Mutation_Set &parent_mutations,Mutation_Annotated_Tree::Muta
         }
     }
 }
-//functor for getting state of all leaves
-struct fix_root_worker:public tbb::task {
-    Mutation_Annotated_Tree::Node *root; //starting node whose subtree need to be processed
-    Mutation_Set parent_mutations; //mutation of parent of "root" relative to the root of the entire tree
-    fix_root_worker(Mutation_Annotated_Tree::Node *root,
-                    const Mutation_Set &parent_mutations)
-        : root(root), parent_mutations(parent_mutations) {}
-    tbb::task* execute() override {
-        //add mutation of "root"
-        for (Mutation_Annotated_Tree::Mutation &m : root->mutations) {
-            ins_mut(parent_mutations, m);
-        }
-        //continuation
-        tbb::empty_task* empty=new(allocate_continuation()) tbb::empty_task();
-        //spawn a task for each children
-        empty->set_ref_count(root->children.size());
-        for (auto child : root->children) {
-            assert(child->parent==root);
-            empty->spawn(*new (empty->allocate_child())fix_root_worker(child, parent_mutations));
-        }
-        //bypass the scheduler to execute continuation task directly to fix ref count
-        // if no child spawned (otherwise it will hang)
-        return root->children.empty()?empty:nullptr;
+//function for processing nodes recursively
+void fix_root_worker_recursive(
+    MatOptimize::Mutation_Annotated_Tree::Node *root,
+    Mutation_Set parent_mutations,
+    tbb::task_group &tg) {
+    //add mutation of "root"
+    for (MatOptimize::Mutation_Annotated_Tree::Mutation &m : root->mutations) {
+        ins_mut(parent_mutations, m);
     }
-};
-void fix_parent(Mutation_Annotated_Tree::Tree &tree) {
+    
+    //spawn a task for each children
+    for (auto child : root->children) {
+        assert(child->parent==root);
+        tg.run([child, parent_mutations, &tg]() {
+            fix_root_worker_recursive(child, parent_mutations, tg);
+        });
+    }
+}
+void fix_parent(MatOptimize::Mutation_Annotated_Tree::Tree &tree) {
     Mutation_Set mutations;
-    tbb::task::spawn_root_and_wait(*new(tbb::task::allocate_root())
-                                   fix_root_worker(tree.root, mutations));
+    tbb::task_group tg;
+    fix_root_worker_recursive(tree.root, mutations, tg);
+    tg.wait();
     auto dfs=tree.depth_first_expansion();
     tbb::parallel_for(tbb::blocked_range<size_t>(0,dfs.size()),[&dfs](tbb::blocked_range<size_t> r) {
         for (size_t idx=r.begin(); idx<r.end(); idx++) {
             auto & mut=dfs[idx]->mutations.mutations;
-            mut.erase(std::remove_if(mut.begin(), mut.end(), [](const MAT::Mutation& mut) {
+            mut.erase(std::remove_if(mut.begin(), mut.end(), [](const MatOptimize::MAT::Mutation& mut) {
                 return mut.get_mut_one_hot()==mut.get_par_one_hot();
             }),mut.end());
         }

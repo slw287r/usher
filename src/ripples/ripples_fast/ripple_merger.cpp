@@ -4,6 +4,9 @@
 #include <cassert>
 #include <stdio.h>
 #include <vector>
+
+namespace ripples {
+
 #ifdef __SSE2__
 #include <emmintrin.h>
 typedef unsigned short __v8hu __attribute__((__vector_size__(16)));
@@ -11,6 +14,15 @@ typedef  short __v8h __attribute__((__vector_size__(16)));
 typedef  int __v4i __attribute__((__vector_size__(16)));
 typedef char __v16b __attribute__((__vector_size__(16)));
 typedef unsigned short __v8hu_u __attribute__((__vector_size__(16), __aligned__(1)));
+
+// Compatibility wrappers for intrinsics not available in clang
+#ifndef __GNUC__
+#define __builtin_ia32_pminsw128(a, b) ((__v8h)_mm_min_epi16((__m128i)(a), (__m128i)(b)))
+#define __builtin_ia32_pmovmskb128(a) _mm_movemask_epi8((__m128i)(a))
+#elif defined(__clang__)
+#define __builtin_ia32_pminsw128(a, b) ((__v8h)_mm_min_epi16((__m128i)(a), (__m128i)(b)))
+#define __builtin_ia32_pmovmskb128(a) _mm_movemask_epi8((__m128i)(a))
+#endif
 #endif
 static int acceptor (const Mut_Count_Out_t &counts, size_t i, size_t j,
                      size_t curr_node_idx, size_t node_size,
@@ -459,11 +471,11 @@ void ripplrs_merger(const Pruned_Sample &pruned_sample,
     tbb::parallel_pipeline(
         nthreads + 1,
         tbb::make_filter<void, std::pair<int, int>>(
-            tbb::filter::serial_in_order,
+            tbb::filter_mode::serial_in_order,
             search_position{sample_mutations, i, j, branch_len, min_range,
                             max_range, last_i}) &
         tbb::make_filter<std::pair<int, int>, void>(
-            tbb::filter::parallel,
+            tbb::filter_mode::parallel,
             check_breakpoint{out_ifc, sample_mutations,
                              skip_start_idx,skip_end_idx,
                              node_size, pasimony_threshold,
@@ -473,3 +485,4 @@ void ripplrs_merger(const Pruned_Sample &pruned_sample,
 
 
 }
+};

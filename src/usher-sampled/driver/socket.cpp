@@ -1,8 +1,8 @@
-#include "src/matOptimize/mutation_annotated_tree.hpp"
-#include "src/usher-sampled/usher.hpp"
+#include "src/ripples/server/ripples_server.hpp"
 #include <atomic>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
+#include <boost/filesystem.hpp>
 #include <boost/program_options.hpp>
 #include <boost/program_options/value_semantic.hpp>
 #include <cerrno>
@@ -29,7 +29,8 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <tbb/scalable_allocator.h>
-#include <tbb/task_scheduler_init.h>
+#include <tbb/info.h>
+#include <tbb/global_control.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -37,6 +38,7 @@
 #include <vector>
 #include <sys/poll.h>
 #include <iostream>
+
 #define BOOST_STACKTRACE_USE_ADDR2LINE
 #include <boost/stacktrace.hpp>
 static void print_stack_trace(int ){
@@ -48,8 +50,8 @@ std::mutex tree_loading_mutex;
 struct tree_info {
     boost::filesystem::path canonical_path;
     std::time_t last_modify_time;
-    MAT::Tree tree;
-    MAT::Tree expanded_tree;
+    MatOptimize::MAT::Tree tree;
+    MatOptimize::MAT::Tree expanded_tree;
     std::unordered_set<std::string> condensed_nodes;
     std::string path;
     int switch_threshold;
@@ -77,7 +79,7 @@ int this_rank = 0;
 unsigned int num_threads;
 std::atomic_bool interrupted(false);
 bool prep_single_tree(std::string path, std::shared_ptr<tree_info> &out) {
-    if (!MAT::load_mutation_annotated_tree(path, out->tree)) {
+    if (!MatOptimize::MAT::load_mutation_annotated_tree(path, out->tree)) {
         return false;
     }
     fix_parent(out->tree);
@@ -98,7 +100,7 @@ bool prep_single_tree(std::string path, std::shared_ptr<tree_info> &out) {
 typedef std::shared_ptr<std::unordered_map<std::string, std::shared_ptr<tree_info> > > TreeCollectionPtr;
 void reload_trees(TreeCollectionPtr &to_replace, const std::vector<std::string>& paths) {
     fprintf(stderr, "loading the tree\n");
-    tbb::task_scheduler_init init(num_threads);
+    tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, num_threads);
     auto next = new std::unordered_map<std::string, std::shared_ptr<tree_info> > (paths.size());
     next->reserve(paths.size()*2);
     for (size_t idx=0; idx<paths.size(); idx++) {
@@ -113,7 +115,6 @@ void reload_trees(TreeCollectionPtr &to_replace, const std::vector<std::string>&
         }
     }
     to_replace.reset(next);
-    init.terminate();
     fprintf(stderr, "finish loading the tree\n");
 }
 void refresh_tree(TreeCollectionPtr &to_replace, std::fstream &tree_paths) {
@@ -281,6 +282,19 @@ std::string get_options(FILE *f, Leader_Thread_Options &options,std::string& ext
         "Input VCF file (in uncompressed or gzip-compressed .gz format)")
         ("existing_samples", po::value<std::string>(&extract_from_existing),
         "extract from existing samples")
+        ("run-ripples", po::bool_switch(&options.run_ripples)->default_value(false),
+        "After placing samples, run ripples to search for evidence of recombination")
+        ("ripples-branch-len,b", po::value<uint32_t>(&options.ripples_branch_len)->default_value(2),
+        "Minimum branch length for a node to be considered as a potential recombinant node in ripples")
+        ("ripples-ancestor-radius,a", po::value<uint32_t>(&options.ripples_ancestor_radius)->default_value(3),
+        "Number of ancestral nodes to search through in ripples when identifying potential recombinant nodes")
+        ("ripples-num-desc-recomb", po::value<uint32_t>(&options.ripples_num_desc_recomb)->default_value(0),
+        "Minimum number of descendant samples for a recombinant node to be considered as a potential recombinant node in ripples")
+        ("ripples-num-desc-search,n", po::value<uint32_t>(&options.ripples_num_desc_search)->default_value(5),
+        "Minimum number of descendant samples for a node to be considered as a potential recombinant node in ripples")
+
+        ("anchor_samples", po::value<std::string>(&options.out_options.anchor_samples_file),
+         "add samples from file to generated subtree(s)")
         (
             "outdir,d",
             po::value<std::string>(&options.out_options.outdir)->default_value("."),
@@ -376,6 +390,8 @@ std::string get_options(FILE *f, Leader_Thread_Options &options,std::string& ext
     options.out_options.outdir = path.generic_string();
     options.override_mutations = false;
     options.first_n_samples=INT_MAX;
+    options.keep_n_tree = 1;
+    options.out_options.only_one_tree = true;
     return mat_path;
 }
 static void child_proc(int fd, TreeCollectionPtr &trees_ptr) {
@@ -397,22 +413,13 @@ static void child_proc(int fd, TreeCollectionPtr &trees_ptr) {
         fclose(f);
         exit(EXIT_FAILURE);
     }
-    tbb::task_scheduler_init init(num_threads);
+    tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, num_threads);
     if (existing_samples != "") {
-        MAT::Tree &tree = iter->second->expanded_tree;
-        std::fstream sample_file(existing_samples,std::ios_base::in);
-        std::string sample_name;
-        std::vector<MAT::Node *> nodes_to_extract;
-        while (sample_file) {
-            std::getline(sample_file, sample_name);
-            if (sample_name != "") {
-                auto node = tree.get_node(sample_name);
-                if (!node) {
-                    fprintf(f, "node %s do not exist\n", sample_name.c_str());
-                } else {
-                    nodes_to_extract.push_back(node);
-                }
-            }
+        MatOptimize::MAT::Tree &tree = iter->second->expanded_tree;
+        std::vector<MatOptimize::MAT::Node *> nodes_to_extract = read_sample_nodes(existing_samples, tree, f);
+        std::vector<MatOptimize::MAT::Node *> anchor_sample_nodes;
+        if (options.out_options.anchor_samples_file != "") {
+            anchor_sample_nodes = read_sample_nodes(options.out_options.anchor_samples_file, tree, f);
         }
         if (options.out_options.detailed_clades) {
             int num_annotation=tree.get_num_annotations();
@@ -439,20 +446,20 @@ static void child_proc(int fd, TreeCollectionPtr &trees_ptr) {
                     "Computing the single subtree for added samples with %zu "
                     "random leaves. \n\n",
                     options.out_options.print_subtrees_single);
-            MAT::get_random_single_subtree(
+                MatOptimize::MAT::get_random_single_subtree(
                 tree, nodes_to_extract, options.out_options.outdir, options.out_options.print_subtrees_single,
-                0, false, options.out_options.retain_original_branch_len);
+                0, false, options.out_options.retain_original_branch_len, anchor_sample_nodes);
         }
         // check_leaves(T);
         if ((options.out_options.print_subtrees_size > 1)) {
             fprintf(stderr, "Computing subtrees for added samples. \n\n");
-            MAT::get_random_sample_subtrees(
+            MatOptimize::MAT::get_random_sample_subtrees(
                 tree, nodes_to_extract, options.out_options.outdir, options.out_options.print_subtrees_size, 0,
-                false, options.out_options.retain_original_branch_len);
+                false, options.out_options.retain_original_branch_len, anchor_sample_nodes);
         }
 
     } else {
-        MAT::Tree &tree = iter->second->tree;
+        MatOptimize::MAT::Tree &tree = iter->second->tree;
         std::vector<Sample_Muts> samples_to_place;
         std::vector<mutated_t> position_wise_out;
         std::vector<mutated_t> position_wise_out_dup;
@@ -503,6 +510,24 @@ static void child_proc(int fd, TreeCollectionPtr &trees_ptr) {
                      sample_start_idx, sample_end_idx, low_confidence_samples,
                      position_wise_out, false);
         fputc('\n', f);
+
+        if (options.run_ripples) {
+            // RIPPLES SERVER INTEGRATION
+            uint32_t branch_len = options.ripples_branch_len;
+            uint32_t num_desc_search = options.ripples_num_desc_search;
+            uint32_t num_desc_recomb = options.ripples_num_desc_recomb;
+            uint32_t ancestor_radius = options.ripples_ancestor_radius;
+            std::string outdir = options.out_options.outdir;
+
+            tree.uncondense_leaves();
+            ripples::server::runner ripples_runner(tree, samples_to_place);
+            ripples::server::ripples_parameters params{branch_len, num_desc_search, num_desc_recomb, ancestor_radius, num_threads, outdir};
+            auto status = ripples_runner(params);
+            if (!status) {
+                fputs(status.msg(), f);
+            }
+        }
+
     }
     fputc(4, f);
     fputc('\n', f);
@@ -571,7 +596,7 @@ static void tree_update_watch(int refresh_period, std::mutex& done_mutex,std::co
             }
         }
         if(need_reload){
-            tbb::task_scheduler_init init(num_threads);
+            tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, num_threads);
             std::lock_guard<std::mutex> lk (tree_loading_mutex);
             if(local_copy==trees_ptr){
                 fprintf(stderr, "refreshing tree\n");
@@ -589,7 +614,6 @@ static void tree_update_watch(int refresh_period, std::mutex& done_mutex,std::co
                     }
                 }
             }
-            init.terminate();
         }
     }
 }
@@ -597,7 +621,7 @@ int main(int argc, char** argv) {
     po::options_description desc{"Options"};
     std::string mgr_fifo;
     std::string socket_path;
-    num_threads=tbb::task_scheduler_init::default_num_threads();
+    num_threads=tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism);
     std::vector<std::string> init_pb_to_load;
     int wait_second;
     int refresh_period;

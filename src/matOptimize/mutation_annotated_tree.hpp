@@ -18,6 +18,7 @@
 #include "tbb/concurrent_unordered_set.h"
 #include "tbb/concurrent_unordered_map.h"
 
+
 #if SAVE_PROFILE == 1
 #  define TIMEIT() InstrumentationTimer timer##__LINE__(__PRETTY_FUNCTION__);
 #else
@@ -88,6 +89,7 @@ inline nuc_2bit::operator nuc_one_hot() const {
     return two_bit_to_one_hot(nuc);
 }
 
+namespace MatOptimize {
 namespace Mutation_Annotated_Tree {
 class Tree;
 class Node;
@@ -302,7 +304,7 @@ class Mutations_Collection {
     }
     void push_back(const Mutation& m) {
         if (m.get_position()>=(int)(Mutation::refs.size()+1)&&m.get_position()!=INT_MAX) {
-            fprintf(stderr, "strange size \n");
+            fprintf(stderr, "strange size %d >= %d\n", m.get_position(), (int)(Mutation::refs.size()+1));
             raise(SIGTRAP);
         }
         if (!mutations.empty()) {
@@ -387,7 +389,7 @@ class Mutations_Collection {
     }
 };
 struct copyable_atomic_uint8_t: public std::atomic_int8_t {
-    copyable_atomic_uint8_t()=default;
+    copyable_atomic_uint8_t() : std::atomic_int8_t{0} {};
     copyable_atomic_uint8_t (copyable_atomic_uint8_t& other) {
         this->store(other.load());
     }
@@ -503,6 +505,7 @@ class Tree {
     std::unordered_map<size_t,  std::string> node_names;
     std::unordered_map<std::string, size_t> node_name_to_idx_map;
     size_t node_idx;
+    size_t num_nodes;
   public:
     typedef  tbb::concurrent_unordered_map<size_t, std::vector<std::string>> condensed_node_t;
     size_t root_ident;
@@ -510,8 +513,24 @@ class Tree {
         root_ident=1;
         root = NULL;
         node_idx=0;
+        num_nodes=0;
         all_nodes.clear();
     }
+
+    void fix_node_idx() {
+        auto dfs = depth_first_expansion();
+        num_nodes = 0;
+        for (auto node: dfs) {
+            node_idx = std::max(node_idx, node->node_id);
+            ++num_nodes;
+        }
+        node_idx++;
+    }
+
+    size_t get_node_idx() const {
+      return num_nodes;
+    }
+    
     void register_node_serial(Node* node) {
         all_nodes.resize(std::max(all_nodes.size(),node->node_id+1),nullptr);
         all_nodes[node->node_id]=node;
@@ -658,12 +677,14 @@ void get_random_single_subtree(const Mutation_Annotated_Tree::Tree &T,
                                std::vector<Node*> samples,
                                std::string outdir, size_t subtree_size,
                                size_t tree_idx = 0, bool use_tree_idx = false,
-                               bool retain_original_branch_len = false);
+                               bool retain_original_branch_len = false,
+                               std::vector<Node*> anchor_samples = std::vector<Node*>());
 void get_random_sample_subtrees(const Mutation_Annotated_Tree::Tree &T,
                                 std::vector<Node*> samples,
                                 std::string outdir, size_t subtree_size,
                                 size_t tree_idx = 0, bool use_tree_idx = false,
-                                bool retain_original_branch_len = false);
+                                bool retain_original_branch_len = false,
+                                std::vector<Node*> anchor_samples = std::vector<Node*>());
 bool load_mutation_annotated_tree (std::string filename,Tree& tree);
 void save_mutation_annotated_tree (const Tree& tree, std::string filename);
 void get_sample_mutation_paths (Mutation_Annotated_Tree::Tree* T, std::vector<Node*> samples, std::string mutation_paths_filename);
@@ -673,7 +694,11 @@ get_subtree_root(const Mutation_Annotated_Tree::Tree &tree,
                                      bool keep_clade_annotations=false) ;
 void write_newick_string_node (const Mutation_Annotated_Tree::Tree& template_tree,std::iostream::basic_ostream& ss, Mutation_Annotated_Tree::Node* node,
         bool print_internal, bool print_branch_len, bool retain_original_branch_len=false, bool uncondense_leaves=false);
-}
-bool check_grand_parent(const Mutation_Annotated_Tree::Node* node,const Mutation_Annotated_Tree::Node* grand_parent);
-nuc_one_hot get_parent_state(Mutation_Annotated_Tree::Node* ancestor,int position);
+};
+
+namespace MAT = Mutation_Annotated_Tree;
+};
+
+bool check_grand_parent(const MatOptimize::Mutation_Annotated_Tree::Node* node,const MatOptimize::Mutation_Annotated_Tree::Node* grand_parent);
+nuc_one_hot get_parent_state(MatOptimize::Mutation_Annotated_Tree::Node* ancestor,int position);
 #endif

@@ -1,39 +1,54 @@
-brew install cmake boost protobuf wget rsync openmpi libtool automake autoconf nasm
-wget https://github.com/intel/isa-l/archive/refs/tags/v2.30.0.tar.gz
-tar -xvf v2.30.0.tar.gz
-pushd isa-l-2.30.0
-./autogen.sh
-./configure --prefix=$(brew --prefix) --libdir=$(brew --prefix)/lib
-make -j2
-make install
-popd
+#brew install cmake coreutils boost protobuf wget rsync openmpi libtool automake autoconf nasm isa-l
+
+AUTO_YES=false
+if [[ "$1" == "-y" ]]; then
+    AUTO_YES=true
+fi
+
+# Check if conda is available
+if ! command -v conda >/dev/null 2>&1; then
+    echo "WARNING: Conda is not installed on this system."
+    if [ "$AUTO_YES" = true ]; then
+        reply="y"
+    else
+        read -p "Would you like to install Miniconda for macOS? (y/n): " reply
+    fi
+    if [[ "$reply" =~ ^[Yy]$ ]]; then
+        curl -fsSL https://repo.anaconda.com/miniconda/Miniconda3-latest-MacOSX-arm64.sh -o miniconda.sh  
+        bash miniconda.sh -b -p "$HOME/miniconda" 
+        rm miniconda.sh 
+        $HOME/miniconda/bin/conda init
+        source "$HOME/miniconda/etc/profile.d/conda.sh"
+    else
+        echo "Cannot proceed without conda. Exiting."
+        exit 1
+    fi
+
+fi
 
 # create build directory
 startDir=$pwd
 cd $(dirname "$0")
-mkdir -p ../build
-cd ../build
+conda env create -f environment.yml
+conda activate usher
+cd ..
 
-# TBB
-wget https://github.com/oneapi-src/oneTBB/releases/download/2019_U9/tbb2019_20191006oss_mac.tgz
-tar -xvzf tbb2019_20191006oss_mac.tgz
-
-# Build UShER
-cmake -DTBB_DIR=${PWD}/tbb2019_20191006oss -DCMAKE_PREFIX_PATH=${PWD}/tbb2019_20191006oss/cmake ..
-make -j2 VERBOSE=1
+# build usher
+cmake -S . -B build 
+cmake --build build --parallel 4 
 
 # install faToVcf
 rsync -aP rsync://hgdownload.soe.ucsc.edu/genome/admin/exe/macOSX.x86_64/faToVcf .
 chmod +x faToVcf
 
 # install mafft
-if ! command -v mafft &> /dev/null; then 
-wget https://mafft.cbrc.jp/alignment/software/mafft-7.471-mac.zip
-unzip mafft-7.471-mac.zip
-cd mafft-mac/
-mv mafft.bat /usr/local/bin/mafft; mv mafftdir /usr/local/bin/
-cd ..
-rm -rf mafft-mac
+if ! command -v mafft >/dev/null 2>&1; then
+    wget https://mafft.cbrc.jp/alignment/software/mafft-7.471-mac.zip
+    unzip mafft-7.471-mac.zip
+    cd mafft-mac/
+    mv mafft.bat /usr/local/bin/mafft; mv mafftdir /usr/local/bin/
+    cd ..
+    rm -rf mafft-mac
 fi
 
 cd $startDir
